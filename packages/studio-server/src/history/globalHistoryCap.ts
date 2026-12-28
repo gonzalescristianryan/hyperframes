@@ -176,6 +176,7 @@ async function takeLockOrNull(home: string): Promise<(() => Promise<void>) | nul
 
 async function trimOneHistory(
   home: string,
+  cutoff: number,
   remaining: number,
   capBytes: number,
   inodeRefs: Map<string, number>,
@@ -184,6 +185,7 @@ async function trimOneHistory(
   const release = await takeLockOrNull(home);
   if (!release) return null;
   try {
+    if ((await lastUsedOffThread(home)) > cutoff) return null;
     const log = await readLog(join(home, "log.jsonl"), () => {});
     if (!log) return null;
     const stored = await storedFilesIn(home);
@@ -192,6 +194,7 @@ async function trimOneHistory(
       : log.baseline;
     return await foldUntilWithinCap(
       home,
+      cutoff,
       log,
       current,
       stored,
@@ -218,6 +221,7 @@ async function persistFoldAndUnlink(
 
 async function foldUntilWithinCap(
   home: string,
+  cutoff: number,
   log: HistoryLog,
   current: Map<string, string>,
   stored: Map<string, StoredFile[]>,
@@ -238,12 +242,13 @@ async function foldUntilWithinCap(
     toDelete.push(...step.paths);
   }
   if (freedBytes === 0 && foldedEntries === 0) return null;
+  if ((await lastUsedOffThread(home)) > cutoff) return null;
   if (!dryRun) await persistFoldAndUnlink(home, log, foldedEntries, toDelete);
   for (const [key, count] of nextRefs) inodeRefs.set(key, count);
   return { freedBytes, foldedEntries };
 }
 
-async function rankedCandidates(historyRoot: string, now: number) {
+async function rankedCandidates(historyRoot: string, cutoff: number) {
   const ids = (await listEntries(historyRoot))
     .filter((entry) => entry.isDirectory() && isHistoryId(entry.name))
     .map((entry) => entry.name);
@@ -251,9 +256,7 @@ async function rankedCandidates(historyRoot: string, now: number) {
     ids.map(async (id) => ({ id, lastUsed: await lastUsedOffThread(join(historyRoot, id)) })),
   );
   // Never touch a project opened today; oldest unused projects are trimmed first.
-  return dated
-    .filter((item) => now - item.lastUsed >= DAY_MS)
-    .sort((a, b) => a.lastUsed - b.lastUsed);
+  return dated.filter((item) => item.lastUsed <= cutoff).sort((a, b) => a.lastUsed - b.lastUsed);
 }
 
 /** Enforces the global history cap across `historyRoot` by folding oldest versions of stale projects first, never
@@ -280,7 +283,8 @@ export async function pruneHistoryToGlobalCap(
   if (totalBefore <= capBytes)
     return { totalBefore, totalAfter: totalBefore, capBytes, trimmed: [], finished: true };
 
-  const candidates = await rankedCandidates(historyRoot, now);
+  const cutoff = now - DAY_MS;
+  const candidates = await rankedCandidates(historyRoot, cutoff);
   let remaining = totalBefore;
   const trimmed: TrimmedHistory[] = [];
   for (const { id } of candidates) {
@@ -290,6 +294,7 @@ export async function pruneHistoryToGlobalCap(
     try {
       const result = await trimOneHistory(
         join(historyRoot, id),
+        cutoff,
         remaining,
         capBytes,
         inodeRefs,
