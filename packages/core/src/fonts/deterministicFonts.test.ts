@@ -13,6 +13,49 @@ import {
   resolveFontFamilyDeclarationFamilies,
 } from "./deterministicFonts.js";
 
+describe("font rules in page text", () => {
+  const interFace = "@font-face { font-family: Inter; src: local(Inter); }";
+  it.each([
+    ["a CSS comment", `<style>/* ${interFace} */</style>`],
+    ["a CSS string", `<style>p::after { content: "${interFace}"; }</style>`],
+    [
+      "an invalid header",
+      `<style>@font-face bogus { font-family: Inter; src: local(Inter); }</style>`,
+    ],
+    ["a custom property", `<style>:root { --example: ${interFace}; }</style>`],
+    [
+      "a value beside broken CSS",
+      `<style>.bad { color red; } :root { --x: ${interFace}; }</style>`,
+    ],
+    [
+      "a nested custom property beside broken CSS",
+      `<style>.bad { color red; } :root { --x: { ${interFace} }; }</style>`,
+    ],
+    ["a script", `<script>const example = "${interFace}";</script>`],
+  ])("embeds Inter when its only font rule is in %s", async (_, example) => {
+    const html = `<html><head>${example}<style>h1 { font-family: Inter; }</style></head><body><h1>Title</h1></body></html>`;
+    const result = await injectDeterministicFontFaces(html, { allowSystemFontCapture: false });
+    expect(result).toContain("data-hyperframes-deterministic-fonts");
+    expect(result).toContain("data:font/woff2;base64,");
+    expect(result).toContain(example);
+  });
+
+  it.each([
+    `${interFace} .unfinished {`,
+    `@media all { .broken { color red; } ${interFace} }`,
+    `.broken { color red; } ${interFace}`,
+    `.broken { color red; } ${interFace} .other { color red; }`,
+  ])("keeps a complete authored face beside malformed CSS in %s", async (css) => {
+    const html = `<style>${css}</style><h1 style="font-family: Inter">Title</h1>`;
+    expect(await injectDeterministicFontFaces(html, { allowSystemFontCapture: false })).toBe(html);
+  });
+
+  it("keeps an active Inter rule even after a commented rule", async () => {
+    const html = `<style>/* ${interFace} */ ${interFace} h1 { font-family: Inter; }</style><h1>Title</h1>`;
+    expect(await injectDeterministicFontFaces(html, { allowSystemFontCapture: false })).toBe(html);
+  });
+});
+
 describe("existing font-face recognition", () => {
   it.each([
     ['@font-face { font-family: "Existing Font"; src: url(font.woff2); }', false],

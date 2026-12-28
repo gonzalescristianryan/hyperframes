@@ -1,3 +1,5 @@
+/// <reference types="./postcss-tokenize" />
+
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -18,6 +20,7 @@ import { extractSfntFace } from "./sfntNames.js";
 import { locateSystemFontVariants, SYSTEM_FONT_SIZE_LIMIT } from "./systemFontLocator.js";
 import { forgetPage, readPage, takePage } from "./pageTree.js";
 import postcss, { type AtRule, type Declaration, type Rule } from "postcss";
+import tokenize from "postcss/lib/tokenize";
 import { parseCss } from "@hyperframes/parsers/postcss";
 import { EMBEDDED_FONT_DATA } from "./fontData.generated.js";
 import { fontToDataUri } from "./fontCompression.js";
@@ -568,28 +571,78 @@ function fontDataUri(
   return uri;
 }
 
+function existingFaceFamily(rule: AtRule): string | undefined {
+  for (const node of rule.nodes ?? []) {
+    if (node.type !== "decl" || node.prop.toLowerCase() !== "font-family") continue;
+    if (!node.source?.end) return;
+    const { input, end } = node.source;
+    if (!input.css.endsWith(";", end.offset)) return;
+    if (input.css.endsWith(":;", end.offset)) continue;
+    return normalizeFamilyName(node.value);
+  }
+}
+
+function* fontFaceStylesheets(css: string): Generator<postcss.Root> {
+  if (!FONT_FACE_RULE_RE.test(css) || !css.includes("}")) return;
+  const root = parseCssRoot(css);
+  if (root) {
+    yield root;
+    return;
+  }
+  // A malformed neighbor can invalidate the stylesheet. Recover complete rules separately.
+  for (const block of fontFaceBlocks(css)) {
+    const recovered = parseCssRoot(block);
+    if (recovered) yield recovered;
+  }
+}
+
+function blockEnd(tokens: ReturnType<typeof tokenize>): number | undefined {
+  let depth = 1;
+  while (!tokens.endOfFile()) {
+    const [type, , offset] = tokens.nextToken();
+    if (type === "{") depth++;
+    if (type === "}") depth--;
+    if (depth === 0) return offset + 1;
+  }
+}
+
+function blockKind(type: string, value: string) {
+  if (type !== "at-word") return "style";
+  return value.toLowerCase() === "@font-face" ? "face" : "group";
+}
+
+function* fontFaceBlocks(css: string): Generator<string> {
+  const input = new postcss.Input(css, { map: false });
+  const tokens = tokenize(input, { ignoreErrors: true });
+  let kind: ReturnType<typeof blockKind> | undefined;
+  let start = 0;
+  while (!tokens.endOfFile()) {
+    const [type, value, offset] = tokens.nextToken();
+    if (["space", "comment"].includes(type)) continue;
+    if (kind === undefined) {
+      kind = blockKind(type, value);
+      start = offset;
+    }
+    if (![";", "{", "}"].includes(type)) continue;
+    if (type === "{" && kind !== "group") {
+      const end = blockEnd(tokens);
+      if (kind === "face" && end !== undefined) yield input.css.slice(start, end);
+    }
+    kind = undefined;
+  }
+}
+
 function extractExistingFontFaces(html: string): Set<string> {
   const families = new Set<string>();
-  const opening = /@font-face\s*\{/gi;
-  const family = /font-family\s*:/gi;
-  while (opening.exec(html)) {
-    family.lastIndex = opening.lastIndex;
-    let declaration = family.exec(html);
-    // The original matcher requires at least one character before ';'.
-    while (declaration && html[family.lastIndex] === ";") {
-      declaration = family.exec(html);
+  for (const style of readPage(html).querySelectorAll("style")) {
+    const css = style.textContent ?? "";
+    for (const root of fontFaceStylesheets(css)) {
+      root.walkAtRules(/^font-face$/i, (rule) => {
+        if (rule.params) return;
+        const family = existingFaceFamily(rule);
+        if (family) families.add(family);
+      });
     }
-    // If this opener has no complete family/semicolon/closer suffix, no later
-    // opener can have one. Never retry the same unmatched suffix.
-    if (!declaration) break;
-    const valueStart = family.lastIndex;
-    const semicolon = html.indexOf(";", valueStart);
-    if (semicolon < 0) break;
-    const end = html.indexOf("}", semicolon + 1);
-    if (end < 0) break;
-    const normalized = normalizeFamilyName(html.slice(valueStart, semicolon));
-    if (normalized) families.add(normalized);
-    opening.lastIndex = end + 1;
   }
   return families;
 }
